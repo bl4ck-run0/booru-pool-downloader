@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Booru Pool Downloader
-// @version      1.0.1
+// @version      1.1.0
 // @description  Bulk-download a booru pool as one ZIP, in post order. Danbooru, Safebooru, Konachan, yande.re, e621. Works with Violentmonkey and Tampermonkey.
 // @author       run0
 // @match        https://danbooru.donmai.us/pools/*
@@ -26,7 +26,6 @@
     (location.pathname.match(/\/pools\/(\d+)/) ||
       location.pathname.match(/\/pool\/show\/(\d+)/) ||
       [])[1];
-
   const ADAPTER = getAdapter();
   if (!POOL_ID || !ADAPTER) return; // not a supported pool page
 
@@ -45,62 +44,72 @@
     zipName: '',
     lastFail: '',
   };
-  let poolName = '';
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pad = (n) => String(n).padStart(4, '0');
 
-  function pad(n) {
-    return String(n).padStart(4, '0');
-  }
-
-  // Each supported booru family exposes pools through its own JSON shape.
   function appendAuth(url) {
     const user = GM_getValue('username', '');
     const key = GM_getValue('api_key', '');
     if (!(user && key)) return url;
-    const sep = url.includes('?') ? '&' : '?';
     return (
-      url + sep + 'login=' + encodeURIComponent(user) + '&api_key=' + encodeURIComponent(key)
+      url + (url.includes('?') ? '&' : '?') +
+      'login=' + encodeURIComponent(user) + '&api_key=' + encodeURIComponent(key)
     );
   }
 
   function getAdapter() {
     const host = location.hostname;
-    if (host.endsWith('.donmai.us')) return danbooruAdapter(host);
+    if (host.endsWith('.donmai.us')) return idsAdapter(host, danbooruPages);
     if (/^(konachan\.com|konachan\.net|yande\.re|behoimi\.org|lolibooru\.moe)$/.test(host)) {
       return moebooruAdapter(host);
     }
-    if (/^(e621\.net|e926\.net)$/.test(host)) return e621Adapter(host);
+    if (/^(e621\.net|e926\.net)$/.test(host)) return idsAdapter(host, e621Pages);
     return null;
   }
 
-  // danbooru + clones: pool JSON lists post ids, post data comes in id batches
-  function danbooruAdapter(host) {
+  // Danbooru and e621 list post ids in the pool JSON; post data pages in
+  // afterwards and posts come back in pool order.
+  function idsAdapter(host, fetchPages) {
     const base = 'https://' + host;
     return {
       async loadPool(id) {
         const pool = await api(appendAuth(base + '/pools/' + id + '.json'));
         const ids = pool.post_ids || [];
         if (!ids.length) throw new Error('pool has no posts');
-        const size = GM_getValue('api_key', '') ? 100 : 20; // anonymous page cap
         const byId = {};
-        for (let i = 0; i < ids.length; i += size) {
-          const chunk = ids.slice(i, i + size);
-          state.note =
-            'Fetching post data ' + (i + 1) + '-' + Math.min(i + size, ids.length) +
-            ' of ' + ids.length;
-          render();
-          const posts = await api(
-            base + '/posts.json?tags=id:' + chunk.join(',') + '&limit=' + chunk.length
-          );
-          for (const p of posts) byId[p.id] = p;
-          await sleep(DELAY_MS);
-        }
+        await fetchPages(base, id, ids, byId);
         return { name: pool.name, posts: ids.map((i) => byId[i]).filter(Boolean) };
       },
     };
+  }
+
+  async function danbooruPages(base, _id, ids, byId) {
+    const size = GM_getValue('api_key', '') ? 100 : 20; // anonymous page cap
+    for (let i = 0; i < ids.length; i += size) {
+      const chunk = ids.slice(i, i + size);
+      state.note =
+        'Fetching post data ' + (i + 1) + '-' + Math.min(i + size, ids.length) +
+        ' of ' + ids.length;
+      render();
+      for (const p of await api(base + '/posts.json?tags=id:' + chunk.join(',') + '&limit=' + chunk.length)) {
+        byId[p.id] = p;
+      }
+      await sleep(DELAY_MS);
+    }
+  }
+
+  async function e621Pages(base, id, _ids, byId) {
+    for (let page = 1; ; page++) {
+      state.note = 'Fetching post data page ' + page;
+      render();
+      const res = await api(base + '/posts.json?tags=pool:' + id + '&limit=320&page=' + page);
+      const posts = Array.isArray(res) ? res : res.posts || [];
+      if (!posts.length) break;
+      for (const p of posts) byId[p.id] = p;
+      if (posts.length < 320) break;
+      await sleep(DELAY_MS);
+    }
   }
 
   // moebooru: pool JSON includes all posts in one call
@@ -116,42 +125,13 @@
     };
   }
 
-  // e621: pool JSON lists ids, post data comes paged via pool: tag search
-  function e621Adapter(host) {
-    const base = 'https://' + host;
-    return {
-      async loadPool(id) {
-        const pool = await api(base + '/pools/' + id + '.json');
-        const ids = pool.post_ids || [];
-        if (!ids.length) throw new Error('pool has no posts');
-        const byId = {};
-        for (let page = 1; ; page++) {
-          state.note = 'Fetching post data page ' + page;
-          render();
-          const res = await api(
-            base + '/posts.json?tags=pool:' + id + '&limit=320&page=' + page
-          );
-          const posts = Array.isArray(res) ? res : res.posts || [];
-          if (!posts.length) break;
-          for (const p of posts) byId[p.id] = p;
-          if (posts.length < 320) break;
-          await sleep(DELAY_MS);
-        }
-        return { name: pool.name, posts: ids.map((i) => byId[i]).filter(Boolean) };
-      },
-    };
-  }
-
-  // Same-origin JSON calls with 429 backoff; GM_xmlhttpRequest allows custom headers
-  function gmRequest(url, headers) {
+  // Same-origin JSON calls and CDN blobs go through GM_xmlhttpRequest: custom
+  // headers and no CORS limits on CDN hosts.
+  function gmXhr(opts) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
-        method: 'GET',
-        url,
-        headers,
-        responseType: 'json',
-        timeout: 30000,
-        onload: (r) => resolve(r),
+        ...opts,
+        onload: resolve,
         onerror: () => reject(new Error('network error')),
         ontimeout: () => reject(new Error('timeout')),
       });
@@ -160,7 +140,7 @@
 
   async function api(url, headers) {
     for (let attempt = 0; attempt < 5; attempt++) {
-      const res = await gmRequest(url, headers);
+      const res = await gmXhr({ method: 'GET', url, headers, responseType: 'json', timeout: 30000 });
       if (res.status === 429) {
         state.note = 'Rate limited, waiting 5 s';
         render();
@@ -173,26 +153,16 @@
     throw new Error('rate limit persists');
   }
 
-  // Media files live on CDN hosts, so GM_xmlhttpRequest bypasses CORS here
-  // Media fetch: page-realm fetch first (CDNs send ACAO:*, and VM-realm blobs
-  // are unreliable in every direction). GM fallback for hosts without CORS.
+  // Media fetch: page-realm fetch first (CDNs send ACAO:*, and GM-realm blobs
+  // are unreliable in every direction); GM fallback for hosts without CORS.
   async function gmBlob(url) {
     try {
       const res = await fetch(url);
       if (res.ok) return await res.blob();
     } catch (e) { /* CORS or network: fall through to GM */ }
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET',
-        url,
-        responseType: 'blob',
-        timeout: 120000,
-        onload: (r) =>
-          r.status === 200 ? resolve(r.response) : reject(new Error('HTTP ' + r.status)),
-        onerror: () => reject(new Error('network error')),
-        ontimeout: () => reject(new Error('timeout')),
-      });
-    });
+    const r = await gmXhr({ method: 'GET', url, responseType: 'blob', timeout: 120000 });
+    if (r.status !== 200) throw new Error('HTTP ' + r.status);
+    return r.response;
   }
 
   function postFileUrl(post) {
@@ -231,22 +201,23 @@
     while (state.paused && !state.cancelled) await sleep(200);
   }
 
-  // Walks the pool's posts in order with throttle + pause + skip logic.
-  // handle(post, i) does the actual work. Returns false when cancelled.
+  // Walks the pool's posts in order with throttle + pause + skip logic;
+  // handle(post, i) does the work. Returns false when cancelled.
   async function iteratePosts(pool, handle) {
     for (let i = 0; i < pool.posts.length; i++) {
       await waitWhilePaused();
       if (state.cancelled) return false;
 
       const post = pool.posts[i];
-      if (!post || !postFileUrl(post)) {
+      const url = postFileUrl(post);
+      if (!post || !url) {
         state.failed++;
         state.lastFail = pad(i + 1) + ' has no file';
         state.note = 'Post ' + pad(i + 1) + ' has no file (deleted or restricted)';
         render();
         continue;
       }
-      state.note = 'Downloading ' + pad(i + 1) + ': ' + (postFileUrl(post).split('/').pop() || '');
+      state.note = 'Downloading ' + pad(i + 1) + ': ' + (url.split('/').pop() || '');
       render();
       await handle(post, i);
       render();
@@ -257,17 +228,19 @@
 
   async function run() {
     if (state.running) return;
-    state.running = true;
-    state.paused = false;
-    state.cancelled = false;
-    state.done = 0;
-    state.failed = 0;
-    state.total = 0;
-    state.note = 'Loading pool';
-    state.packed = false;
-    state.zipBlob = null;
-    state.zipName = '';
-    state.lastFail = '';
+    Object.assign(state, {
+      running: true,
+      paused: false,
+      cancelled: false,
+      done: 0,
+      failed: 0,
+      total: 0,
+      note: 'Loading pool',
+      packed: false,
+      zipBlob: null,
+      zipName: '',
+      lastFail: '',
+    });
     render();
 
     let pool;
@@ -280,7 +253,6 @@
       return;
     }
 
-    poolName = pool.name;
     state.total = pool.posts.length;
     try {
       await runZip(pool);
@@ -294,7 +266,7 @@
       ? 'Cancelled'
       : state.lastFail
         ? 'Done. Failures: ' + state.lastFail
-        : 'Done';
+        : state.note; // keep the auto-save result note
     state.running = false;
     render();
   }
@@ -307,8 +279,7 @@
         const blob = await gmBlob(postFileUrl(post));
         if (!(blob && blob.size > 0)) throw new Error('empty response from CDN');
         entries.push({ name: filenameFor(i, post), blob });
-        got++;
-        state.done = got;
+        state.done = ++got;
       } catch (e) {
         state.failed++;
         state.lastFail = pad(i + 1) + ': ' + e.message;
@@ -320,17 +291,26 @@
 
     state.note = 'Packing ZIP';
     render();
-    const out = await buildZip(entries);
+    state.zipBlob = await buildZip(entries);
     // Save happens on a fresh button click: Firefox needs user activation for
     // programmatic downloads and truncates GM_download of large blobs/data URLs.
-    state.zipBlob = out;
     state.zipName = POOL_ID + '_' + sanitizeName(pool.name) + '.zip';
     state.packed = true;
-    state.note = 'Packed. Click "Save ZIP" to save the file.';
+    // Auto-save now; the Save ZIP button stays as fallback for when the
+    // manager refuses (Firefox needs a fresh user activation to save).
+    state.note = 'Packed, saving ZIP';
+    render();
+    try {
+      await saveBlobFile(state.zipBlob, state.zipName);
+      state.note = 'Saved: ' + state.zipName;
+    } catch (e) {
+      state.note = 'Packed. Click "Save ZIP" to save (' + e.message + ').';
+    }
   }
 
   // Anchor-click save: needs a fresh user gesture and a working file-chooser
-  // portal. Second choice; the manager save is primary.
+  // portal (observed crash on kwin_wayland: xdg-desktop-portal-gtk exits 1),
+  // so it is second choice; the manager save is primary.
   function saveZipAnchor() {
     const url = URL.createObjectURL(state.zipBlob);
     const a = document.createElement('a');
@@ -355,11 +335,11 @@
       fr.onerror = () => reject(new Error('could not read zip data'));
       fr.readAsDataURL(blob);
     });
-    return Promise.resolve(dataUrl).then((url) => {
-      if (typeof GM_download !== 'function') {
-        throw new Error('GM_download unavailable: check Tampermonkey permissions');
-      }
-      return new Promise((resolve, reject) => {
+    return dataUrl.then((url) =>
+      new Promise((resolve, reject) => {
+        if (typeof GM_download !== 'function') {
+          return reject(new Error('GM_download unavailable: check Tampermonkey permissions'));
+        }
         GM_download({
           url,
           name: filename,
@@ -367,8 +347,8 @@
           onerror: (e) => reject(new Error((e && e.error) || 'download error')),
           ontimeout: () => reject(new Error('timeout')),
         });
-      });
-    });
+      })
+    );
   }
 
   // Minimal STORE zip writer (no compression, verified with unzip -t).
@@ -400,19 +380,14 @@
     for (const { name, blob } of entries) {
       const nameBytes = enc.encode(name);
       const bytes = new Uint8Array(await blob.arrayBuffer());
-      if (bytes.length !== blob.size) {
-        throw new Error('read mismatch on ' + name);
-      }
-      let crc = -1;
-      crc = updateCrc(crc, bytes);
-      const crcFinal = (crc ^ -1) >>> 0;
+      if (bytes.length !== blob.size) throw new Error('read mismatch on ' + name);
+      const crcFinal = (updateCrc(-1, bytes) ^ -1) >>> 0;
       const size = blob.size;
 
       const lfh = new Uint8Array(30 + nameBytes.length);
       const dv = new DataView(lfh.buffer);
       dv.setUint32(0, 0x04034b50, true);
       dv.setUint16(4, 20, true);
-      dv.setUint16(6, 0, true);
       dv.setUint16(8, 0, true); // method: STORE
       dv.setUint16(10, time, true);
       dv.setUint16(12, date, true);
@@ -420,7 +395,6 @@
       dv.setUint32(18, size, true);
       dv.setUint32(22, size, true);
       dv.setUint16(26, nameBytes.length, true);
-      dv.setUint16(28, 0, true);
       lfh.set(nameBytes, 30);
       // The raw blob goes into the output directly. Typed arrays built from
       // userscript-manager realm buffers get dropped by Firefox's Blob
@@ -437,8 +411,6 @@
       dv.setUint32(0, 0x02014b50, true);
       dv.setUint16(4, 20, true);
       dv.setUint16(6, 20, true);
-      dv.setUint16(8, 0, true);
-      dv.setUint16(10, 0, true);
       dv.setUint16(12, time, true);
       dv.setUint16(14, date, true);
       dv.setUint32(16, e.crcFinal, true);
@@ -468,7 +440,7 @@
     return new Blob(parts, { type: 'application/zip' });
   }
 
-  // Panel is injected at document start and survives SPA-free booru pages
+  // Panel survives SPA-free booru pages; injected once at document start.
   function buildUI() {
     const panel = document.createElement('div');
     panel.id = 'dbr-pool-dl';
@@ -484,26 +456,15 @@
         #dbr-pool-dl * { box-sizing: border-box; }
         #dbr-pool-dl .dbr-head { display: flex; align-items: center; gap: 6px; font-weight: bold; }
         #dbr-pool-dl .dbr-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        #dbr-pool-dl #dbr-toggle {
-          flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer;
-          background: none; color: #9aa3b2; border: none; font: inherit;
-        }
+        #dbr-pool-dl #dbr-toggle { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer; background: none; color: #9aa3b2; border: none; font: inherit; }
         #dbr-pool-dl .dbr-row { display: flex; gap: 6px; margin: 6px 0; }
-        #dbr-pool-dl .dbr-row input {
-          width: 100%; min-width: 0; padding: 2px 4px;
-          background: #101018; color: #dfe3ea;
-          border: 1px solid #4a4a55; border-radius: 4px; font: inherit;
-        }
+        #dbr-pool-dl .dbr-row input { width: 100%; min-width: 0; padding: 2px 4px; background: #101018; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
         #dbr-pool-dl #dbr-stats { margin-bottom: 4px; }
         #dbr-pool-dl #dbr-barwrap { height: 6px; background: #101018; border-radius: 3px; overflow: hidden; margin-bottom: 4px; }
         #dbr-pool-dl #dbr-bar { height: 100%; width: 0; background: #6ea8fe; transition: width .2s; }
         #dbr-pool-dl #dbr-note { color: #9aa3b2; min-height: 16px; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         #dbr-pool-dl .dbr-btns { display: flex; gap: 6px; }
-        #dbr-pool-dl button.dbr-btn {
-          flex: 1; padding: 4px 6px; cursor: pointer;
-          background: #2b2b36; color: #dfe3ea;
-          border: 1px solid #4a4a55; border-radius: 4px; font: inherit;
-        }
+        #dbr-pool-dl button.dbr-btn { flex: 1; padding: 4px 6px; cursor: pointer; background: #2b2b36; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
         #dbr-pool-dl button.dbr-btn:disabled { opacity: .45; cursor: default; }
         #dbr-pool-dl button.dbr-btn:not(:disabled):hover { background: #3a3a48; }
         #dbr-pool-dl .dbr-hint { margin-top: 6px; color: #7c8595; }
@@ -533,7 +494,7 @@
 
     document.documentElement.appendChild(panel);
 
-    // collapse toggle
+    // collapse toggle, persisted
     const body = panel.querySelector('#dbr-body');
     const toggle = panel.querySelector('#dbr-toggle');
     const applyCollapsed = () => {
@@ -575,12 +536,7 @@
         run();
       }
     });
-    // Fallback: anchor click. Dies when the file-chooser portal crashes
-    // (observed on kwin_wayland: xdg-desktop-portal-gtk exits 1), so it is
-    // second choice.
-    panel.querySelector('#dbr-gmd').addEventListener('click', () => {
-      saveZipAnchor();
-    });
+    panel.querySelector('#dbr-gmd').addEventListener('click', saveZipAnchor);
     panel.querySelector('#dbr-pause').addEventListener('click', (e) => {
       state.paused = !state.paused;
       e.target.textContent = state.paused ? 'Resume' : 'Pause';
@@ -591,20 +547,19 @@
   }
 
   function render() {
-    const $ = (id) => document.getElementById(id);
-    if (!$('dbr-stats')) return;
-    $('dbr-stats').textContent = state.total
+    const el = (id) => document.getElementById(id);
+    if (!el('dbr-stats')) return;
+    el('dbr-stats').textContent = state.total
       ? state.done + ' / ' + state.total + (state.failed ? ' (' + state.failed + ' failed)' : '')
       : 'Idle';
-    $('dbr-bar').style.width = state.total ? 100 * (state.done / state.total) + '%' : '0%';
-    $('dbr-note').textContent = state.note;
-    $('dbr-go').disabled = state.running;
-    $('dbr-pause').disabled = !state.running;
-    $('dbr-cancel').disabled = !state.running;
-    $('dbr-pause').textContent = state.paused ? 'Resume' : 'Pause';
-    $('dbr-go').textContent =
-      state.packed && !state.running ? 'Save ZIP' : 'Download pool';
-    $('dbr-fallback').hidden = !(state.packed && !state.running);
+    el('dbr-bar').style.width = state.total ? 100 * (state.done / state.total) + '%' : '0%';
+    el('dbr-note').textContent = state.note;
+    el('dbr-go').disabled = state.running;
+    el('dbr-pause').disabled = !state.running;
+    el('dbr-cancel').disabled = !state.running;
+    el('dbr-pause').textContent = state.paused ? 'Resume' : 'Pause';
+    el('dbr-go').textContent = state.packed && !state.running ? 'Save ZIP' : 'Download pool';
+    el('dbr-fallback').hidden = !(state.packed && !state.running);
   }
 
   buildUI();
