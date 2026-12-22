@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Booru Pool Downloader
-// @version      1.0.0
+// @version      1.0.1
 // @description  Bulk-download a booru pool as one ZIP, in post order. Danbooru, Safebooru, Konachan, yande.re, e621. Works with Violentmonkey and Tampermonkey.
 // @author       run0
 // @match        https://danbooru.donmai.us/pools/*
@@ -131,7 +131,7 @@
           const res = await api(
             base + '/posts.json?tags=pool:' + id + '&limit=320&page=' + page
           );
-          const posts = res.posts || [];
+          const posts = Array.isArray(res) ? res : res.posts || [];
           if (!posts.length) break;
           for (const p of posts) byId[p.id] = p;
           if (posts.length < 320) break;
@@ -196,14 +196,31 @@
   }
 
   function postFileUrl(post) {
-    const u = post.file_url || (post.file && post.file.url) || '';
+    const u =
+      post.file_url ||
+      (post.file && post.file.url) ||
+      (post.files && post.files.original && post.files.original.url) ||
+      '';
     if (u.startsWith('//')) return 'https:' + u;
     if (u.startsWith('/')) return location.origin + u;
-    return u;
+    if (u) return u;
+    // e621's new API omits URLs for logged-out users; the CDN path is md5-derived
+    const f = post.files && post.files.meta;
+    if (f && f.md5)
+      return (
+        'https://static1.' + location.hostname + '/data/' +
+        f.md5.slice(0, 2) + '/' + f.md5.slice(2, 4) + '/' + f.md5 + '.' + (f.ext || 'bin')
+      );
+    return '';
   }
 
   function postFileExt(post) {
-    return post.file_ext || (post.file && post.file.ext) || 'bin';
+    return (
+      post.file_ext ||
+      (post.file && post.file.ext) ||
+      (post.files && post.files.meta && post.files.meta.ext) ||
+      'bin'
+    );
   }
 
   function filenameFor(index, post) {
@@ -269,7 +286,8 @@
       await runZip(pool);
     } catch (e) {
       state.failed++;
-      state.lastFail = 'packing: ' + (e.message || e);
+      state.lastFail =
+        'packing: ' + (e.message || e) + (state.lastFail ? ' (last post: ' + state.lastFail + ')' : '');
     }
 
     state.note = state.cancelled
