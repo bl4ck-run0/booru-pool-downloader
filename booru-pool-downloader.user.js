@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Booru Pool Downloader
-// @version      1.2.0
+// @version      1.3.0
 // @description  Bulk-download a booru pool as one ZIP, in post order. Danbooru, Safebooru, Konachan, yande.re, e621, Derpibooru galleries and tags. Works with Violentmonkey and Tampermonkey.
 // @author       run0
 // @match        https://danbooru.donmai.us/pools/*
@@ -19,6 +19,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_deleteValue
 // @connect      *
 // ==/UserScript==
 
@@ -55,13 +56,29 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const pad = (n) => String(n).padStart(4, '0');
 
+  // Credentials are stored per site: creds:<hostname> -> {user, key}.
+  function siteCreds() {
+    return GM_getValue('creds:' + location.hostname, { user: '', key: '' });
+  }
+
+  // one-time migration from the old global username/api_key storage
+  (function migrateCreds() {
+    const oldUser = GM_getValue('username');
+    const oldKey = GM_getValue('api_key');
+    if (oldUser === undefined && oldKey === undefined) return;
+    if ((oldUser || oldKey) && !(siteCreds().user || siteCreds().key)) {
+      GM_setValue('creds:' + location.hostname, { user: oldUser || '', key: oldKey || '' });
+    }
+    GM_deleteValue('username');
+    GM_deleteValue('api_key');
+  })();
+
   function appendAuth(url) {
-    const user = GM_getValue('username', '');
-    const key = GM_getValue('api_key', '');
-    if (!(user && key)) return url;
+    const c = siteCreds();
+    if (!(c.user && c.key)) return url;
     return (
       url + (url.includes('?') ? '&' : '?') +
-      'login=' + encodeURIComponent(user) + '&api_key=' + encodeURIComponent(key)
+      'login=' + encodeURIComponent(c.user) + '&api_key=' + encodeURIComponent(c.key)
     );
   }
 
@@ -110,7 +127,7 @@
   }
 
   async function danbooruPages(base, _id, ids, byId) {
-    const size = GM_getValue('api_key', '') ? 100 : 20; // anonymous page cap
+    const size = siteCreds().key ? 100 : 20; // anonymous page cap
     for (let i = 0; i < ids.length; i += size) {
       const chunk = ids.slice(i, i + size);
       state.note =
@@ -156,7 +173,7 @@
   function philomenaAdapter(host) {
     const base = 'https://' + host;
     const auth = () => {
-      const k = GM_getValue('api_key', '');
+      const k = siteCreds().key;
       return k ? '&key=' + encodeURIComponent(k) : '';
     };
     return {
@@ -535,7 +552,10 @@
         }
         :host * { box-sizing: border-box; }
         .dbr-head { display: flex; align-items: center; gap: 6px; font-weight: bold; }
-        .dbr-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dbr-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+        #dbr-gear { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer; background: none; color: #9aa3b2; border: none; font: inherit; }
+        #dbr-settings { margin-bottom: 4px; }
+        #dbr-sethost { color: #7c8595; margin-bottom: 2px; }
         #dbr-toggle { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer; background: none; color: #9aa3b2; border: none; font: inherit; }
         .dbr-row { display: flex; gap: 6px; margin: 6px 0; }
         .dbr-row input { width: 100%; min-width: 0; padding: 2px 4px; background: #101018; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
@@ -556,11 +576,17 @@
       <div class="dbr-head">
         <button id="dbr-toggle" title="Collapse">▾</button>
         <span>${POOL_ID ? 'Pool #' + POOL_ID : (TARGET_Q ? TARGET_Q.label : '')}</span>
+        <button id="dbr-gear" title="Settings">⚙</button>
       </div>
       <div id="dbr-body">
-        <div class="dbr-row">
-          <input id="dbr-user" placeholder="Username (optional)">
-          <input id="dbr-key" placeholder="API key (optional)" type="password">
+        <div id="dbr-settings" hidden>
+          <div id="dbr-sethost"></div>
+          <div class="dbr-row">
+            <input id="dbr-user" placeholder="Username (optional)">
+          </div>
+          <div class="dbr-row">
+            <input id="dbr-key" placeholder="API key" type="password">
+          </div>
         </div>
         <div id="dbr-stats">Idle</div>
         <div id="dbr-barwrap"><div id="dbr-bar"></div></div>
@@ -591,16 +617,31 @@
     });
     applyCollapsed();
 
+    // settings: per-site credentials, opened from the gear button
+    const settingsBox = PANEL_ROOT.querySelector('#dbr-settings');
+    const gear = PANEL_ROOT.querySelector('#dbr-gear');
+    PANEL_ROOT.querySelector('#dbr-sethost').textContent = 'Credentials for ' + location.hostname;
     const userInput = PANEL_ROOT.querySelector('#dbr-user');
     const keyInput = PANEL_ROOT.querySelector('#dbr-key');
-    userInput.value = GM_getValue('username', '');
-    keyInput.value = GM_getValue('api_key', '');
+    const creds = siteCreds();
+    userInput.value = creds.user || '';
+    keyInput.value = creds.key || '';
     const saveCreds = () => {
-      GM_setValue('username', userInput.value.trim());
-      GM_setValue('api_key', keyInput.value.trim());
+      GM_setValue('creds:' + location.hostname, {
+        user: userInput.value.trim(),
+        key: keyInput.value.trim(),
+      });
     };
     userInput.addEventListener('change', saveCreds);
     keyInput.addEventListener('change', saveCreds);
+    gear.addEventListener('click', () => {
+      settingsBox.hidden = !settingsBox.hidden;
+    });
+    // philomena sites have global keyboard shortcuts that would swallow
+    // keystrokes aimed at these fields
+    for (const input of [userInput, keyInput]) {
+      input.addEventListener('keydown', (e) => e.stopPropagation());
+    }
 
     PANEL_ROOT.querySelector('#dbr-go').addEventListener('click', () => {
       saveCreds();
