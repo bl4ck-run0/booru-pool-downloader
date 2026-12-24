@@ -2,7 +2,7 @@
 
 A userscript that bulk-downloads pools from boorus. Open any pool page and a small panel appears in the corner. One click later you get a single ZIP, with every file numbered in pool order so comics and image series stay in sequence.
 
-Works on Danbooru, Safebooru, Konachan, yande.re, behoimi.org, lolibooru.moe, e621 and e926.
+Works on Danbooru, Safebooru, Konachan, yande.re, behoimi.org, lolibooru.moe, e621, e926 and Derpibooru galleries and tags. On Derpibooru, tag and search pages (`/tags/...`, `/search?q=...`) work too; files are numbered in the site's default order, newest first.
 
 ## Install
 

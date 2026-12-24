@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Booru Pool Downloader
-// @version      1.1.0
-// @description  Bulk-download a booru pool as one ZIP, in post order. Danbooru, Safebooru, Konachan, yande.re, e621. Works with Violentmonkey and Tampermonkey.
+// @version      1.2.0
+// @description  Bulk-download a booru pool as one ZIP, in post order. Danbooru, Safebooru, Konachan, yande.re, e621, Derpibooru galleries and tags. Works with Violentmonkey and Tampermonkey.
 // @author       run0
 // @match        https://danbooru.donmai.us/pools/*
 // @match        https://safebooru.donmai.us/pools/*
@@ -12,6 +12,9 @@
 // @match        https://lolibooru.moe/pool/show/*
 // @match        https://e621.net/pools/*
 // @match        https://e926.net/pools/*
+// @match        https://derpibooru.org/galleries/*
+// @match        https://derpibooru.org/tags/*
+// @match        https://derpibooru.org/search*
 // @grant        GM_download
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
@@ -25,9 +28,13 @@
   const POOL_ID =
     (location.pathname.match(/\/pools\/(\d+)/) ||
       location.pathname.match(/\/pool\/show\/(\d+)/) ||
+      location.pathname.match(/\/galleries\/(\d+)/) ||
       [])[1];
   const ADAPTER = getAdapter();
-  if (!POOL_ID || !ADAPTER) return; // not a supported pool page
+  // Derpibooru tag/search pages: the "pool" is a search query.
+  const TARGET_Q = derpiSearchQuery();
+  if ((!POOL_ID && !TARGET_Q) || !ADAPTER) return; // not a supported page
+  const PREFIX = POOL_ID || sanitizeName(TARGET_Q.label);
 
   const DELAY_MS = 500; // between API calls and file downloads
 
@@ -58,6 +65,23 @@
     );
   }
 
+  // /search?q=... is used verbatim; /tags/<slug> is decoded with philomena's
+  // slug scheme (space->+, -colon-, -slash-, -dash-).
+  function derpiSearchQuery() {
+    if (location.hostname !== 'derpibooru.org') return null;
+    const q = new URLSearchParams(location.search).get('q');
+    if (location.pathname.startsWith('/search') && q) return { label: q, q };
+    const m = location.pathname.match(/^\/tags\/([^/]+)/);
+    if (m) {
+      const name = decodeURIComponent(m[1]).replace(/\+/g, ' ')
+        .replace(/-colon-/g, ':')
+        .replace(/-slash-/g, '/')
+        .replace(/-dash-/g, '-');
+      return { label: name, q: name.includes(' ') ? '"' + name + '"' : name };
+    }
+    return null;
+  }
+
   function getAdapter() {
     const host = location.hostname;
     if (host.endsWith('.donmai.us')) return idsAdapter(host, danbooruPages);
@@ -65,6 +89,7 @@
       return moebooruAdapter(host);
     }
     if (/^(e621\.net|e926\.net)$/.test(host)) return idsAdapter(host, e621Pages);
+    if (host === 'derpibooru.org') return philomenaAdapter(host);
     return null;
   }
 
@@ -121,6 +146,58 @@
         const posts = pool.posts || [];
         if (!posts.length) throw new Error('pool has no posts (login may be required)');
         return { name: pool.name || 'pool ' + id, posts };
+      },
+    };
+  }
+
+  // Derpibooru (philomena): no single-gallery endpoint, so images come from
+  // search; sf=gallery_id sorts by the curator's position, which matches the
+  // order shown on the gallery page. The key goes in a `key` param.
+  function philomenaAdapter(host) {
+    const base = 'https://' + host;
+    const auth = () => {
+      const k = GM_getValue('api_key', '');
+      return k ? '&key=' + encodeURIComponent(k) : '';
+    };
+    return {
+      async loadPool(id) {
+        let label = 'search ' + id;
+        let listQ;
+        if (TARGET_Q) {
+          // tag or search page: keep the site's default ordering
+          label = TARGET_Q.label;
+          listQ = encodeURIComponent(TARGET_Q.q);
+        } else {
+          // filter_id 560415 is the public "Everything" filter; without it the
+        // anonymous default filter hides explicit images and the search is empty.
+        const found = await api(
+          base + '/api/v1/json/search/galleries?q=id:' + id + '&filter_id=560415' + auth()
+        );
+          const gal = (found.galleries || [])[0];
+          if (!gal) throw new Error('gallery not found');
+          label = gal.title || 'gallery ' + id;
+          listQ = 'gallery_id:' + id;
+        }
+        const posts = [];
+        for (let page = 1; ; page++) {
+          state.note = 'Fetching images page ' + page;
+          render();
+          const res = await api(
+            base + '/api/v1/json/search/images?q=' + listQ + '&per_page=50&page=' + page +
+            '&filter_id=560415' + (TARGET_Q ? '' : '&sf=gallery_id:' + id + '&sd=asc') + auth()
+          );
+          for (const img of res.images || []) {
+            posts.push({
+              id: img.id,
+              file_url: img.view_url || (img.representations && img.representations.full) || '',
+              file_ext: img.format || 'bin',
+            });
+          }
+          if (!res.images || res.images.length < 50) break;
+          await sleep(DELAY_MS);
+        }
+        if (!posts.length) throw new Error('no images for query: ' + decodeURIComponent(listQ));
+        return { name: label, posts };
       },
     };
   }
@@ -194,7 +271,7 @@
   }
 
   function filenameFor(index, post) {
-    return POOL_ID + '_' + pad(index + 1) + '.' + postFileExt(post);
+    return PREFIX + '_' + pad(index + 1) + '.' + postFileExt(post);
   }
 
   async function waitWhilePaused() {
@@ -294,7 +371,7 @@
     state.zipBlob = await buildZip(entries);
     // Save happens on a fresh button click: Firefox needs user activation for
     // programmatic downloads and truncates GM_download of large blobs/data URLs.
-    state.zipName = POOL_ID + '_' + sanitizeName(pool.name) + '.zip';
+    state.zipName = PREFIX + '_' + sanitizeName(pool.name) + '.zip';
     state.packed = true;
     // Auto-save now; the Save ZIP button stays as fallback for when the
     // manager refuses (Firefox needs a fresh user activation to save).
@@ -440,38 +517,45 @@
     return new Blob(parts, { type: 'application/zip' });
   }
 
-  // Panel survives SPA-free booru pages; injected once at document start.
+  // Panel lives in a shadow root with a constructed stylesheet: boorus like
+  // Derpibooru send style-src without 'unsafe-inline', which would strip an
+  // inline <style> element; CSSOM stylesheets are not subject to CSP.
+  let PANEL_ROOT = null;
   function buildUI() {
     const panel = document.createElement('div');
     panel.id = 'dbr-pool-dl';
-    panel.innerHTML = `
-      <style>
-        #dbr-pool-dl {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`
+        :host {
           position: fixed; top: 12px; right: 12px; z-index: 99999;
           width: 280px; padding: 8px;
           background: rgba(24, 24, 32, 0.95); color: #dfe3ea;
           font: 12px/1.5 sans-serif;
           border: 1px solid #4a4a55; border-radius: 8px;
         }
-        #dbr-pool-dl * { box-sizing: border-box; }
-        #dbr-pool-dl .dbr-head { display: flex; align-items: center; gap: 6px; font-weight: bold; }
-        #dbr-pool-dl .dbr-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        #dbr-pool-dl #dbr-toggle { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer; background: none; color: #9aa3b2; border: none; font: inherit; }
-        #dbr-pool-dl .dbr-row { display: flex; gap: 6px; margin: 6px 0; }
-        #dbr-pool-dl .dbr-row input { width: 100%; min-width: 0; padding: 2px 4px; background: #101018; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
-        #dbr-pool-dl #dbr-stats { margin-bottom: 4px; }
-        #dbr-pool-dl #dbr-barwrap { height: 6px; background: #101018; border-radius: 3px; overflow: hidden; margin-bottom: 4px; }
-        #dbr-pool-dl #dbr-bar { height: 100%; width: 0; background: #6ea8fe; transition: width .2s; }
-        #dbr-pool-dl #dbr-note { color: #9aa3b2; min-height: 16px; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        #dbr-pool-dl .dbr-btns { display: flex; gap: 6px; }
-        #dbr-pool-dl button.dbr-btn { flex: 1; padding: 4px 6px; cursor: pointer; background: #2b2b36; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
-        #dbr-pool-dl button.dbr-btn:disabled { opacity: .45; cursor: default; }
-        #dbr-pool-dl button.dbr-btn:not(:disabled):hover { background: #3a3a48; }
-        #dbr-pool-dl .dbr-hint { margin-top: 6px; color: #7c8595; }
-      </style>
+        :host * { box-sizing: border-box; }
+        .dbr-head { display: flex; align-items: center; gap: 6px; font-weight: bold; }
+        .dbr-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #dbr-toggle { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; cursor: pointer; background: none; color: #9aa3b2; border: none; font: inherit; }
+        .dbr-row { display: flex; gap: 6px; margin: 6px 0; }
+        .dbr-row input { width: 100%; min-width: 0; padding: 2px 4px; background: #101018; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
+        #dbr-stats { margin-bottom: 4px; }
+        #dbr-barwrap { height: 6px; background: #101018; border-radius: 3px; overflow: hidden; margin-bottom: 4px; }
+        #dbr-bar { height: 100%; width: 0; background: #6ea8fe; transition: width .2s; }
+        #dbr-note { color: #9aa3b2; min-height: 16px; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .dbr-btns { display: flex; gap: 6px; }
+        button.dbr-btn { flex: 1; padding: 4px 6px; cursor: pointer; background: #2b2b36; color: #dfe3ea; border: 1px solid #4a4a55; border-radius: 4px; font: inherit; }
+        button.dbr-btn:disabled { opacity: .45; cursor: default; }
+        button.dbr-btn:not(:disabled):hover { background: #3a3a48; }
+        .dbr-hint { margin-top: 6px; color: #7c8595; }
+    `);
+    const root = panel.attachShadow({ mode: 'open' });
+    root.adoptedStyleSheets = [sheet];
+    PANEL_ROOT = root;
+    root.innerHTML = `
       <div class="dbr-head">
         <button id="dbr-toggle" title="Collapse">▾</button>
-        <span>Pool #${POOL_ID}</span>
+        <span>${POOL_ID ? 'Pool #' + POOL_ID : (TARGET_Q ? TARGET_Q.label : '')}</span>
       </div>
       <div id="dbr-body">
         <div class="dbr-row">
@@ -489,14 +573,14 @@
         <div class="dbr-btns" id="dbr-fallback" hidden>
           <button class="dbr-btn" id="dbr-gmd">If nothing saved: save without the manager</button>
         </div>
-        <div class="dbr-hint">Saves one ZIP: ${POOL_ID}_name.zip, numbered in pool order.</div>
+        <div class="dbr-hint">Saves one ZIP: ${PREFIX}_name.zip, numbered in pool order.</div>
       </div>`;
 
     document.documentElement.appendChild(panel);
 
     // collapse toggle, persisted
-    const body = panel.querySelector('#dbr-body');
-    const toggle = panel.querySelector('#dbr-toggle');
+    const body = PANEL_ROOT.querySelector('#dbr-body');
+    const toggle = PANEL_ROOT.querySelector('#dbr-toggle');
     const applyCollapsed = () => {
       body.style.display = GM_getValue('collapsed', false) ? 'none' : '';
       toggle.textContent = GM_getValue('collapsed', false) ? '▸' : '▾';
@@ -507,8 +591,8 @@
     });
     applyCollapsed();
 
-    const userInput = panel.querySelector('#dbr-user');
-    const keyInput = panel.querySelector('#dbr-key');
+    const userInput = PANEL_ROOT.querySelector('#dbr-user');
+    const keyInput = PANEL_ROOT.querySelector('#dbr-key');
     userInput.value = GM_getValue('username', '');
     keyInput.value = GM_getValue('api_key', '');
     const saveCreds = () => {
@@ -518,7 +602,7 @@
     userInput.addEventListener('change', saveCreds);
     keyInput.addEventListener('change', saveCreds);
 
-    panel.querySelector('#dbr-go').addEventListener('click', () => {
+    PANEL_ROOT.querySelector('#dbr-go').addEventListener('click', () => {
       saveCreds();
       if (state.packed && !state.running) {
         state.note = 'Saving ZIP';
@@ -536,18 +620,18 @@
         run();
       }
     });
-    panel.querySelector('#dbr-gmd').addEventListener('click', saveZipAnchor);
-    panel.querySelector('#dbr-pause').addEventListener('click', (e) => {
+    PANEL_ROOT.querySelector('#dbr-gmd').addEventListener('click', saveZipAnchor);
+    PANEL_ROOT.querySelector('#dbr-pause').addEventListener('click', (e) => {
       state.paused = !state.paused;
       e.target.textContent = state.paused ? 'Resume' : 'Pause';
     });
-    panel.querySelector('#dbr-cancel').addEventListener('click', () => {
+    PANEL_ROOT.querySelector('#dbr-cancel').addEventListener('click', () => {
       state.cancelled = true;
     });
   }
 
   function render() {
-    const el = (id) => document.getElementById(id);
+    const el = (id) => PANEL_ROOT && PANEL_ROOT.querySelector('#' + id);
     if (!el('dbr-stats')) return;
     el('dbr-stats').textContent = state.total
       ? state.done + ' / ' + state.total + (state.failed ? ' (' + state.failed + ' failed)' : '')
